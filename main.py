@@ -10,10 +10,7 @@ import cv2
 import os
 import time
 
-
-# ================================================================
-# GAUSSIAN KERNEL
-# ================================================================
+# Gaussian kernel
 def gaussian_kernel(distances, sigma=0.1):
     return np.exp(-(distances ** 2) / (2.0 * sigma ** 2))
 
@@ -28,9 +25,7 @@ def compute_edge_strength(image_f, kernel=3, blur_sigma=0.0):
     return mag / (mag.max() + 1e-7)
 
 
-# ================================================================
-# FEATURE EXTRACTION
-# ================================================================
+# Feature
 def build_features(image_f,
                    spatial_weight=0.05,
                    use_edges=False,
@@ -46,17 +41,13 @@ def build_features(image_f,
     yn = yg.flatten() / float(h) * spatial_weight
 
     if use_hsv:
-        # Áp dụng không gian HSV từ Slide 55
-        # Lưu ý: Với ảnh float32 [0,1], OpenCV trả về Hue từ 0-360 độ. Cần đổi sang Radian.
         hsv = cv2.cvtColor(image_f, cv2.COLOR_BGR2HSV)
         H_rad = hsv[:, :, 0].flatten() * (np.pi / 180.0)
         S = hsv[:, :, 1].flatten()
         V = hsv[:, :, 2].flatten()
         
-        # X = [cos(h), sin(h), s, v, x, y]
         cols = [np.cos(H_rad), np.sin(H_rad), S, V, xn, yn]
     else:
-        # Không gian LAB cũ
         lab = cv2.cvtColor(image_f, cv2.COLOR_BGR2Lab)
         L_  = lab[:, :, 0].flatten() / 100.0
         a_  = (lab[:, :, 1].flatten() + 128) / 255.0
@@ -68,9 +59,9 @@ def build_features(image_f,
                                          blur_sigma=edge_blur)
         cols.append(edge_mag.flatten() * edge_weight)
 
-    # Add trimap-distance guidance for hard cases (e.g., white cloth on white wall).
+    # Add trimap-distance guidance for hard cases (white cloth on white wall)
     # These channels bias KNN toward pixels with similar geodesic role:
-    # closer to known FG interior vs closer to known BG exterior.
+    # closer to known FG interior vs closer to known BG exterior
     if seed_features is not None:
         d_fg, d_bg = seed_features
         cols.append(d_fg.flatten() * distance_weight)
@@ -79,9 +70,7 @@ def build_features(image_f,
     return np.column_stack(cols).astype(np.float64)
 
 
-# ================================================================
-# TRIMAP PRE-PROCESSING
-# ================================================================
+# Trimap preprocessing
 def dilate_trimap(trimap, radius=5):
     k         = cv2.getStructuringElement(
                     cv2.MORPH_ELLIPSE, (2*radius+1, 2*radius+1))
@@ -97,7 +86,7 @@ def build_seed_distance_features(trimap):
     fg_known = (trimap == 255).astype(np.uint8)
     bg_known = (trimap == 0).astype(np.uint8)
 
-    # distanceTransform computes distance to zero pixels, so invert masks.
+    # distanceTransform computes distance to zero pixels, so invert masks
     d_fg = cv2.distanceTransform(1 - fg_known, cv2.DIST_L2, 3)
     d_bg = cv2.distanceTransform(1 - bg_known, cv2.DIST_L2, 3)
 
@@ -106,9 +95,7 @@ def build_seed_distance_features(trimap):
     return d_fg.astype(np.float32), d_bg.astype(np.float32)
 
 
-# ================================================================
-# CORE KNN MATTING
-# ================================================================
+# KNN MATTING
 def knn_matting(image_bgr, trimap,
                 my_lambda=100,
                 K=10,
@@ -147,27 +134,25 @@ def knn_matting(image_bgr, trimap,
                        edge_kernel=edge_kernel,
                        edge_blur=edge_blur)
 
-    # ---- KNN (ball_tree: faster than brute-force for d≤20) ----
     print(f"    Finding {K}-NN  (N={N})...")
     t0 = time.time()
     nn = sklearn.neighbors.NearestNeighbors(
-        n_neighbors=K + 1,      # +1: pixel is its own nearest neighbour
+        n_neighbors=K + 1,     
         algorithm='ball_tree',
         n_jobs=-1)
     nn.fit(X)
     distances, indices = nn.kneighbors(X)
-    distances = distances[:, 1:]    # drop self
+    distances = distances[:, 1:]    
     indices   = indices[:, 1:]
     print(f"    KNN done in {time.time()-t0:.1f}s")
 
-    # ---- Affinity A (Gaussian) and Laplacian L ----
     kv  = gaussian_kernel(distances, sigma=sigma)
     ri  = np.repeat(np.arange(N), K)
     ci  = indices.flatten()
     weights = kv.flatten()
 
     # Edge barrier suppresses links that cross strong boundaries.
-    # This helps preserve narrow transparent gaps (e.g., sleeve-body gap).
+    # This helps preserve narrow transparent gaps (sleeve-body gap).
     if use_edge_barrier and edge_barrier > 0.0:
         edge_mag = compute_edge_strength(image_f,
                                          kernel=edge_barrier_kernel,
@@ -178,24 +163,24 @@ def knn_matting(image_bgr, trimap,
 
     A   = scipy.sparse.csr_matrix(
               (weights, (ri, ci)), shape=(N, N), dtype=np.float64)
-    A   = A.maximum(A.T)            # symmetrise: every edge bidirectional
+    A   = A.maximum(A.T)            
     D   = scipy.sparse.diags(np.array(A.sum(axis=1)).flatten(), format='csr')
     L   = (D - A).tocsr()
 
-    # ---- Trimap constraint matrices ----
+    # Trimap constraint matrices
     is_fg    = (trimap_f == 1.0).astype(np.float64).flatten()
     is_bg    = (trimap_f == 0.0).astype(np.float64).flatten()
     is_known = is_fg + is_bg
     M        = scipy.sparse.diags(is_known, format='csr')
     v        = is_fg
 
-    # ---- Solve ----
+    # SOLVE
     LHS      = (L + my_lambda * M).tocsr()
     RHS      = my_lambda * v
     warnings.filterwarnings('ignore')
     alpha_1d = _solve(LHS, RHS)
 
-    # Force exact trimap values (eliminates solver float imprecision)
+    # eliminates solver float imprecision
     alpha_1d[is_fg.astype(bool)] = 1.0
     alpha_1d[is_bg.astype(bool)] = 0.0
     alpha_1d = np.clip(alpha_1d, 0.0, 1.0)
@@ -204,23 +189,20 @@ def knn_matting(image_bgr, trimap,
 
 
 def _solve(LHS, RHS):
-    """spsolve (direct LU) first; fall back to LSQR if it fails."""
     try:
-        print("    Solving (spsolve)...")
-        t0    = time.time()
-        alpha = scipy.sparse.linalg.spsolve(LHS, RHS)
-        print(f"    spsolve done in {time.time()-t0:.1f}s")
-        return alpha
-    except Exception as e:
-        print(f"    spsolve failed ({e}), using LSQR...")
         t0    = time.time()
         alpha = scipy.sparse.linalg.lsqr(LHS, RHS, atol=1e-6, btol=1e-6)[0]
         print(f"    LSQR done in {time.time()-t0:.1f}s")
         return alpha
+    except Exception as e:
+        print(f"    LSQR failed ({e}), using spsolve...")
+        t0    = time.time()
+        alpha = scipy.sparse.linalg.spsolve(LHS, RHS)
+        print(f"    spsolve done in {time.time()-t0:.1f}s")
+        return alpha
 
-# ================================================================
-# SPEED COMPARISON  — bear only (representative, fastest image)
-# ================================================================
+
+# SPEED COMPARISON  — bear image only
 def run_speed_comparison(image_bgr, trimap, img_name='bear', K=10):
     print(f"\n  [Speed Comparison] building system for {img_name}...")
     h, w = image_bgr.shape[:2]
@@ -250,9 +232,8 @@ def run_speed_comparison(image_bgr, trimap, img_name='bear', K=10):
     LHS   = (Lp + 100 * M_m).tocsr()
     RHS   = 100 * is_fg
 
-    # Use plain string keys internally; newline versions only for chart labels
-    timings    = {}   # key -> seconds
-    chart_labels = {} # key -> display label (with \n for bar chart)
+    timings    = {}   
+    chart_labels = {} 
 
     # 1. spsolve
     try:
@@ -297,7 +278,7 @@ def run_speed_comparison(image_bgr, trimap, img_name='bear', K=10):
                     bar.get_height() + max(vals)*0.02,
                     f'{v:.2f}s', ha='center', va='bottom', fontsize=9)
         plt.tight_layout()
-        path = f'./result_13/{img_name}_speed_comparison.png'
+        path = f'./result_lsqr/{img_name}_speed_comparison.png'
         plt.savefig(path, dpi=150, bbox_inches='tight')
         plt.close()
         print(f"    Saved speed chart -> {path}")
@@ -305,9 +286,8 @@ def run_speed_comparison(image_bgr, trimap, img_name='bear', K=10):
     return timings
 
 
-# ================================================================
-# UTILITIES
-# ================================================================
+
+# Composite
 def composite(alpha, image_bgr, bg_bgr):
     h, w = image_bgr.shape[:2]
     a3   = alpha[:, :, np.newaxis]
@@ -329,21 +309,17 @@ def save_alpha_grid(alphas_dict, img_name):
         ax.axis('off')
     plt.suptitle(f'{img_name} — alpha matte comparison', fontsize=10)
     plt.tight_layout()
-    path = f'./result_13/{img_name}_alpha_grid.png'
+    path = f'./result_lsqr/{img_name}_alpha_grid.png'
     plt.savefig(path, dpi=150, bbox_inches='tight')
     plt.close()
     print(f"  Saved alpha grid -> {path}")
 
 
-# ================================================================
 # MAIN
-# ================================================================
 if __name__ == '__main__':
-    os.makedirs('./result_13', exist_ok=True)
+    os.makedirs('./result_lsqr', exist_ok=True)
 
     bg_original = cv2.imread('./background/garden.png')
-    if bg_original is None:
-        print("Warning: background not found — compositing on black.")
 
     image_configs = {
         'bear': {
@@ -458,12 +434,12 @@ if __name__ == '__main__':
             print(f"\n  Config: {label}  params={cfg}")
 
             alpha = knn_matting(image, trimap, **cfg)
-            cfg['label'] = label   # restore for re-use
+            cfg['label'] = label
 
             collected_alphas[label] = alpha
-            cv2.imwrite(f'./result_13/{img_name}_{label}.png',
+            cv2.imwrite(f'./result_lsqr/{img_name}_{label}.png',
                         composite(alpha, image, bg_original))
-            cv2.imwrite(f'./result_13/{img_name}_{label}_alpha.png',
+            cv2.imwrite(f'./result_lsqr/{img_name}_{label}_alpha.png',
                         (alpha * 255).astype(np.uint8))
             print(f"  Saved: {img_name}_{label}")
 

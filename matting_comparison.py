@@ -11,11 +11,9 @@ import cv2
 import os
 import time
 
-os.makedirs('./result_comparison', exist_ok=True)
+os.makedirs('./result_comparison_lsqr', exist_ok=True)
 
-# ================================================================
-# SHARED UTILITIES
-# ================================================================
+# Composite
 def composite(alpha, image_bgr, bg_bgr):
     h, w = image_bgr.shape[:2]
     a3 = alpha[:, :, np.newaxis]
@@ -26,9 +24,7 @@ def composite(alpha, image_bgr, bg_bgr):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-# ================================================================
-# KNN MATTING  (your original, best configs)
-# ================================================================
+# KNN MATTING
 def gaussian_kernel(distances, sigma=0.1):
     return np.exp(-(distances ** 2) / (2.0 * sigma ** 2))
 
@@ -123,20 +119,17 @@ def knn_matting(image_bgr, trimap, my_lambda=100, K=10, spatial_weight=0.05,
     RHS = my_lambda * v
     warnings.filterwarnings('ignore')
     try:
-        alpha_1d = scipy.sparse.linalg.spsolve(LHS, RHS)
-    except Exception:
         alpha_1d = scipy.sparse.linalg.lsqr(LHS, RHS, atol=1e-6, btol=1e-6)[0]
+    except Exception:
+        alpha_1d = scipy.sparse.linalg.spsolve(LHS, RHS)
 
     alpha_1d[is_fg.astype(bool)] = 1.0
     alpha_1d[is_bg.astype(bool)] = 0.0
     return np.clip(alpha_1d, 0.0, 1.0).reshape((h, w))
 
 
-# ================================================================
-# BAYESIAN MATTING  (Chuang et al., CVPR'01)
-# ================================================================
+# BAYESIAN MATTING
 def _fit_gaussian(pixels, weights):
-    """Fit weighted Gaussian to a set of RGB pixels."""
     W = weights.sum() + 1e-8
     mu = (weights[:, None] * pixels).sum(axis=0) / W
     diff = pixels - mu
@@ -145,7 +138,6 @@ def _fit_gaussian(pixels, weights):
 
 
 def _solve_alpha_fb(C, F_mu, F_cov, B_mu, B_cov, sigma_c=0.01, max_iter=50):
-    """Iteratively solve for alpha, F, B given observed color C."""
     alpha = 0.5
     F = F_mu.copy()
     B = B_mu.copy()
@@ -154,11 +146,10 @@ def _solve_alpha_fb(C, F_mu, F_cov, B_mu, B_cov, sigma_c=0.01, max_iter=50):
     I = np.eye(3)
 
     for _ in range(max_iter):
-        # Fix alpha → solve for F, B
         a = alpha
         A_mat = np.block([
-            [F_cov_inv + I * a**2 / sigma_c,     I * a * (1 - a) / sigma_c],
-            [I * a * (1 - a) / sigma_c,           B_cov_inv + I * (1 - a)**2 / sigma_c]
+            [F_cov_inv + I * a**2 / sigma_c, I * a * (1 - a) / sigma_c],
+            [I * a * (1 - a) / sigma_c, B_cov_inv + I * (1 - a)**2 / sigma_c]
         ])
         b_vec = np.concatenate([
             F_cov_inv @ F_mu + C * a / sigma_c,
@@ -171,7 +162,6 @@ def _solve_alpha_fb(C, F_mu, F_cov, B_mu, B_cov, sigma_c=0.01, max_iter=50):
         F = np.clip(fb[:3], 0, 1)
         B = np.clip(fb[3:], 0, 1)
 
-        # Fix F, B → solve for alpha
         denom = np.dot(F - B, F - B) + 1e-8
         alpha = np.clip(np.dot(C - B, F - B) / denom, 0, 1)
 
@@ -180,11 +170,6 @@ def _solve_alpha_fb(C, F_mu, F_cov, B_mu, B_cov, sigma_c=0.01, max_iter=50):
 
 def bayesian_matting(image_bgr, trimap, sigma_c=0.01, n_clusters=5,
                      window_radius=25, min_pixels=10, **kwargs):
-    """
-    Bayesian Matting — Chuang et al. CVPR'01.
-    For each unknown pixel, collect nearby FG/BG samples, fit Gaussians,
-    and iteratively solve for alpha.
-    """
     print("  [Bayesian] running...")
     t0 = time.time()
     h, w = image_bgr.shape[:2]
@@ -197,11 +182,10 @@ def bayesian_matting(image_bgr, trimap, sigma_c=0.01, n_clusters=5,
     alpha = np.zeros((h, w), dtype=np.float64)
     alpha[fg_mask] = 1.0
 
-    # Precompute fg/bg pixel positions and colors
-    fg_pos = np.argwhere(fg_mask)   # (N,2) row,col
+    fg_pos = np.argwhere(fg_mask)  
     bg_pos = np.argwhere(bg_mask)
 
-    fg_colors = image_f[fg_pos[:, 0], fg_pos[:, 1]]  # (N,3)
+    fg_colors = image_f[fg_pos[:, 0], fg_pos[:, 1]] 
     bg_colors = image_f[bg_pos[:, 0], bg_pos[:, 1]]
 
     unk_pixels = np.argwhere(unk_mask)
@@ -213,10 +197,8 @@ def bayesian_matting(image_bgr, trimap, sigma_c=0.01, n_clusters=5,
 
         C = image_f[r, c]
 
-        # Spatial Gaussian weights for FG samples
         dist_fg = np.sqrt((fg_pos[:, 0] - r)**2 + (fg_pos[:, 1] - c)**2)
         w_fg = np.exp(-dist_fg**2 / (2 * window_radius**2))
-        # Keep only nearby samples
         mask_fg = w_fg > 0.05
         if mask_fg.sum() < min_pixels:
             mask_fg = np.argsort(dist_fg)[:max(min_pixels, 5)]
@@ -247,12 +229,8 @@ def bayesian_matting(image_bgr, trimap, sigma_c=0.01, n_clusters=5,
     return alpha.astype(np.float64)
 
 
-# ================================================================
-# ROBUST MATTING  (Wang & Cohen, CVPR'07) — simplified
-# ================================================================
+# ROBUST MATTING 
 def _collect_samples_along_boundary(mask, n_samples=500):
-    """Sample pixels along the boundary of a known region."""
-    # Erode to find inner boundary
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     eroded = cv2.erode(mask.astype(np.uint8), kernel)
     boundary = mask.astype(np.uint8) - eroded
@@ -266,7 +244,6 @@ def _collect_samples_along_boundary(mask, n_samples=500):
 
 
 def _distance_ratio(C, F, B):
-    """Compute distance ratio R_d for a sample pair (F, B)."""
     FB = F - B
     denom = np.dot(FB, FB) + 1e-8
     alpha_hat = np.clip(np.dot(C - B, FB) / denom, 0, 1)
@@ -277,11 +254,6 @@ def _distance_ratio(C, F, B):
 
 def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
                    top_pairs=3, **kwargs):
-    """
-    Robust Matting — Wang & Cohen CVPR'07 (simplified).
-    For each unknown pixel, find best FG/BG sample pairs by confidence,
-    then refine with a graph-based optimization using color-line weights.
-    """
     print("  [Robust] running...")
     t0 = time.time()
     np.random.seed(42)
@@ -298,7 +270,6 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
     confidence = np.zeros((h, w), dtype=np.float64)
     confidence[fg_mask] = 1.0
 
-    # Sample boundary pixels from FG and BG
     fg_pos = _collect_samples_along_boundary(fg_mask, n_samples)
     bg_pos = _collect_samples_along_boundary(bg_mask, n_samples)
 
@@ -314,19 +285,15 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
 
         C = image_f[r, c]
 
-        # Proximity weights for FG samples (Eq. from slide 54)
         dist_fg = np.linalg.norm(fg_colors - C, axis=1)
         D_F = dist_fg.min() + 1e-8
         w_fg = np.exp(-(dist_fg**2) / (D_F**2))
 
-        # Proximity weights for BG samples
         dist_bg = np.linalg.norm(bg_colors - C, axis=1)
         D_B = dist_bg.min() + 1e-8
         w_bg = np.exp(-(dist_bg**2) / (D_B**2))
 
-        # Evaluate all FG×BG pairs and pick top_pairs by confidence
         best_pairs = []
-        # Subsample to keep runtime reasonable
         fg_idx = np.argsort(w_fg)[-min(30, len(w_fg)):]
         bg_idx = np.argsort(w_bg)[-min(30, len(w_bg)):]
 
@@ -350,13 +317,11 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
         alpha[r, c] = np.clip(alpha_est, 0, 1)
         confidence[r, c] = conf_est
 
-    # ---- Graph refinement (color-line neighbor weights) ----
     print("  [Robust] graph refinement...")
     N = h * w
     alpha_init = alpha.flatten()
     conf_flat = confidence.flatten()
 
-    # Build neighbor weight matrix using local color-line model (3x3 windows)
     rows, cols_list, vals = [], [], []
     pad = cv2.copyMakeBorder(image_f, 1, 1, 1, 1, cv2.BORDER_REFLECT)
     for i in range(h):
@@ -387,7 +352,6 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
     D_mat = scipy.sparse.diags(np.array(W.sum(axis=1)).flatten())
     L = (D_mat - W).tocsr()
 
-    # Data term: anchor known and estimated pixels
     is_fg_flat = fg_mask.flatten().astype(np.float64)
     is_bg_flat = bg_mask.flatten().astype(np.float64)
     is_known = is_fg_flat + is_bg_flat
@@ -396,7 +360,6 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
     gamma = 0.1
     lam = 100.0
 
-    # Confidence-weighted data term for unknown pixels
     data_weight = lam * is_known + gamma * is_unk * conf_flat
     M_data = scipy.sparse.diags(data_weight)
     v_data = lam * is_fg_flat + gamma * is_unk * conf_flat * alpha_init
@@ -405,9 +368,9 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
     RHS = v_data
     warnings.filterwarnings('ignore')
     try:
-        alpha_1d = scipy.sparse.linalg.spsolve(LHS, RHS)
-    except Exception:
         alpha_1d = scipy.sparse.linalg.lsqr(LHS, RHS, atol=1e-6, btol=1e-6)[0]
+    except Exception:
+        alpha_1d = scipy.sparse.linalg.spsolve(LHS, RHS)
 
     alpha_1d[is_fg_flat.astype(bool)] = 1.0
     alpha_1d[is_bg_flat.astype(bool)] = 0.0
@@ -415,16 +378,8 @@ def robust_matting(image_bgr, trimap, n_samples=300, sigma_conf=0.1,
     return np.clip(alpha_1d, 0, 1).reshape((h, w))
 
 
-# ================================================================
-# COMPARISON TABLE FIGURE
-# ================================================================
+# COMPARISON
 def save_comparison_table(results, img_name, original_image, bg_bgr):
-    """
-    results: list of dict with keys:
-        'method': str
-        'alpha': np.ndarray (H,W) float [0,1]
-    Saves a figure: rows = methods, cols = [alpha matte, composited result]
-    """
     n_methods = len(results)
     fig, axes = plt.subplots(n_methods, 2,
                              figsize=(10, 3.5 * n_methods),
@@ -449,7 +404,6 @@ def save_comparison_table(results, img_name, original_image, bg_bgr):
         axes[row, 1].imshow(comp_rgb)
         axes[row, 1].axis('off')
 
-        # Row label on the left
         axes[row, 0].set_ylabel(method_label, fontsize=11,
                                 rotation=0, labelpad=90,
                                 va='center', ha='right')
@@ -459,15 +413,13 @@ def save_comparison_table(results, img_name, original_image, bg_bgr):
     plt.suptitle(f'{img_name.upper()} — Matting Method Comparison',
                  fontsize=14, fontweight='bold', y=1.01)
     plt.tight_layout()
-    out_path = f'./result_comparison/{img_name}_method_comparison.png'
+    out_path = f'./result_comparison_lsqr/{img_name}_method_comparison.png'
     plt.savefig(out_path, dpi=150, bbox_inches='tight')
     plt.close()
     print(f"  Saved comparison table -> {out_path}")
 
 
-# ================================================================
-# CONFIGS
-# ================================================================
+
 IMAGE_CONFIGS = {
     'bear': {
         'knn': dict(
@@ -510,15 +462,13 @@ IMAGE_CONFIGS = {
 }
 
 METHOD_LABELS = {
-    'knn':     'KNN Matting\n(ours, best config)',
-    'bayesian':'Bayesian Matting\n(Chuang et al., CVPR\'01)',
-    'robust':  'Robust Matting\n(Wang & Cohen, CVPR\'07)',
+    'knn':     'KNN Matting\n',
+    'bayesian':'Bayesian Matting\n',
+    'robust':  'Robust Matting\n',
 }
 
 
-# ================================================================
 # MAIN
-# ================================================================
 if __name__ == '__main__':
     bg_original = cv2.imread('./background/garden.png')
     if bg_original is None:
@@ -542,31 +492,28 @@ if __name__ == '__main__':
         t0 = time.time()
         alpha_knn = knn_matting(image, trimap, **cfg_map['knn'])
         print(f"  [KNN] total time: {time.time()-t0:.1f}s")
-        cv2.imwrite(f'./result_comparison/{img_name}_knn_alpha.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_knn_alpha.png',
                     (alpha_knn * 255).astype(np.uint8))
-        cv2.imwrite(f'./result_comparison/{img_name}_knn_composite.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_knn_composite.png',
                     composite(alpha_knn, image, bg_original))
         results.append({'method': METHOD_LABELS['knn'], 'alpha': alpha_knn})
 
         # --- Bayesian ---
         print(f"\n  [Bayesian] config: {cfg_map['bayesian']}")
         alpha_bay = bayesian_matting(image, trimap, **cfg_map['bayesian'])
-        cv2.imwrite(f'./result_comparison/{img_name}_bayesian_alpha.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_bayesian_alpha.png',
                     (alpha_bay * 255).astype(np.uint8))
-        cv2.imwrite(f'./result_comparison/{img_name}_bayesian_composite.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_bayesian_composite.png',
                     composite(alpha_bay, image, bg_original))
         results.append({'method': METHOD_LABELS['bayesian'], 'alpha': alpha_bay})
 
         # --- Robust ---
         print(f"\n  [Robust] config: {cfg_map['robust']}")
         alpha_rob = robust_matting(image, trimap, **cfg_map['robust'])
-        cv2.imwrite(f'./result_comparison/{img_name}_robust_alpha.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_robust_alpha.png',
                     (alpha_rob * 255).astype(np.uint8))
-        cv2.imwrite(f'./result_comparison/{img_name}_robust_composite.png',
+        cv2.imwrite(f'./result_comparison_lsqr/{img_name}_robust_composite.png',
                     composite(alpha_rob, image, bg_original))
         results.append({'method': METHOD_LABELS['robust'], 'alpha': alpha_rob})
 
-        # --- Comparison table figure ---
         save_comparison_table(results, img_name, image, bg_original)
-
-    print("\n\nAll done! Results saved to ./result_comparison/")
